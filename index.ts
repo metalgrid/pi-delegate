@@ -39,6 +39,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { loadDisabled, modelKey, modelPolicy, saveDisabled, type ModelIdentity } from "./model-policy.ts";
+import { registerDialogs, type DialogHandler } from "./dialogs.ts";
 import { modelPicker } from "./model-picker.ts";
 
 const modelPreferencesFile = () => path.join(getAgentDir(), "delegate-models.json");
@@ -812,6 +813,7 @@ async function runAgent(
 	signal: AbortSignal | undefined,
 	onUpdate: ((partial: any) => void) | undefined,
 	makeDetails: (results: TaskResult[]) => unknown,
+	onDialog: DialogHandler,
 	childId?: string,
 	onReady?: (child: ChildSession) => void,
 	onSettled?: () => void,
@@ -872,7 +874,7 @@ async function runAgent(
 		if (agent.systemPrompt) {
 			tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-delegate-"));
 			const tmpPath = path.join(tmpDir, "system-prompt.md");
-			await fs.promises.writeFile(tmpPath, agent.systemPrompt, { mode: 0o600 });
+			await fs.promises.writeFile(tmpPath, `${agent.systemPrompt}\n\nThe parent agent answers RPC dialogs, including ask_user. A reply is not proof of human approval.\n`, { mode: 0o600 });
 			args.push("--append-system-prompt", tmpPath);
 		}
 
@@ -886,6 +888,7 @@ async function runAgent(
 				stdio: ["pipe", "pipe", "pipe"],
 			});
 			let buf = "";
+			const lifetime = new AbortController();
 			let closed = false;
 			let settled = false;
 			let requestId = 0;
@@ -896,6 +899,7 @@ async function runAgent(
 				pending.clear();
 			};
 			const endInput = () => {
+				lifetime.abort();
 				if (!proc.stdin.destroyed && proc.stdin.writable) proc.stdin.end();
 			};
 			const sendRpc = (type: "prompt" | "steer" | "follow_up", message: string, timeoutMs = 10_000) =>
@@ -928,6 +932,13 @@ async function runAgent(
 				(killTimer as any).unref?.();
 				return true;
 			};
+			proc.stdin.on("error", (error) => {
+				settlePending(error.message);
+				if (!closed && !settled && !wasAborted) {
+					result.errorMessage = error.message;
+					terminate();
+				}
+			});
 			const child: ChildSession = {
 				send: (type, message) => sendRpc(type, message),
 				terminate,
@@ -939,6 +950,14 @@ async function runAgent(
 				try {
 					ev = JSON.parse(line);
 				} catch {
+					return;
+				}
+
+				if (ev.type === "extension_ui_request" && typeof ev.id === "string") {
+					onDialog(`${childId ?? agentName} (${task.slice(0, 160)})`, ev, lifetime.signal, (answer) => {
+						if (closed || !proc.stdin.writable) return;
+						proc.stdin.write(`${JSON.stringify({ type: "extension_ui_response", id: ev.id, ...answer })}\n`);
+					});
 					return;
 				}
 
@@ -977,8 +996,9 @@ async function runAgent(
 				}
 			};
 
-			proc.stdout.on("data", (d: Buffer) => {
-				buf += d.toString();
+			proc.stdout.setEncoding("utf8");
+			proc.stdout.on("data", (d: string) => {
+				buf += d;
 				const lines = buf.split("\n");
 				buf = lines.pop() || "";
 				for (const line of lines) processLine(line.endsWith("\r") ? line.slice(0, -1) : line);
@@ -988,11 +1008,13 @@ async function runAgent(
 			});
 			proc.on("close", (code) => {
 				closed = true;
+				lifetime.abort();
 				if (buf.trim()) processLine(buf);
 				settlePending("Child session closed.");
 				resolve(code ?? (settled ? 0 : 1));
 			});
 			proc.on("error", (err) => {
+				lifetime.abort();
 				result.errorMessage = err.message;
 				settlePending(err.message);
 				resolve(1);
@@ -1008,7 +1030,7 @@ async function runAgent(
 
 			if (signal) {
 				if (signal.aborted) terminate();
-				else signal.addEventListener("abort", terminate, { once: true });
+				else signal.addEventListener("abort", terminate, { once: true, signal: lifetime.signal });
 			}
 		});
 
@@ -1143,6 +1165,7 @@ async function orchestrateConsensus(opts: {
 	catalog: ModelIdentity[];
 	thinking?: string;
 	signal: AbortSignal | undefined;
+	onDialog: DialogHandler;
 	onPhase?: (text: string, details: ConsensusDetails) => void;
 }): Promise<ConsensusDetails> {
 	const { agents, agent, task, cwd, n, maxRounds, solverModels, thinking, signal } = opts;
@@ -1173,7 +1196,7 @@ async function orchestrateConsensus(opts: {
 	const viable = (rs: TaskResult[]) => rs.filter((r) => !isFailedResult(r) && proposalText(r));
 
 	const spawnJudge = async () => {
-		const judge = await runAgent(cwd, agents, agent, judgeTaskPrompt(task, texts), solverModels[0] ?? "", opts.catalog, thinking, signal, undefined, () => undefined);
+		const judge = await runAgent(cwd, agents, agent, judgeTaskPrompt(task, texts), solverModels[0] ?? "", opts.catalog, thinking, signal, undefined, () => undefined, opts.onDialog);
 		children.push(judge);
 		return judge;
 	};
@@ -1182,7 +1205,7 @@ async function orchestrateConsensus(opts: {
 	const runSolvers = async (prompts: string[]) => {
 		generation++;
 		const results = await mapConcurrent(prompts, MAX_CONCURRENCY, (prompt, i) =>
-			runAgent(cwd, agents, agent, prompt, solverModels[i] ?? solverModels[0] ?? "", opts.catalog, thinking, signal, undefined, () => undefined),
+			runAgent(cwd, agents, agent, prompt, solverModels[i] ?? solverModels[0] ?? "", opts.catalog, thinking, signal, undefined, () => undefined, opts.onDialog),
 		);
 		children.push(...results);
 		const ok = viable(results).map(proposalText);
@@ -1282,6 +1305,7 @@ export default function (pi: ExtensionAPI) {
 	const depth = getDelegateDepth();
 	if (depth >= MAX_DELEGATION_DEPTH) return;
 
+	const dialogs = registerDialogs(pi);
 	const backgroundJobs = new Map<string, BackgroundJob>();
 	let acceptingBackgroundCompletions = true;
 
@@ -1405,6 +1429,7 @@ export default function (pi: ExtensionAPI) {
 					makePendingResult(task.agent, task.task, task.cwd, task.model, withChildIds ? `${jobId}:${index + 1}` : undefined, task.thinking),
 				);
 
+			let handleDialog = dialogs.background;
 			const runTask = async (
 				task: ResolvedTask,
 				runSignal: AbortSignal | undefined,
@@ -1416,7 +1441,7 @@ export default function (pi: ExtensionAPI) {
 					const result = await runAgent(task.cwd, agents, task.agent, task.task, task.model, ctx.modelRegistry.getAll(), task.thinking, runSignal, (partial: any) => {
 						const update = partial.details?.results[0] as TaskResult | undefined;
 						if (update) onTaskUpdate(update);
-					}, (results) => mkDetails(results), task.childId, onReady, onSettled);
+					}, (results) => mkDetails(results), handleDialog, task.childId, onReady, onSettled);
 					onTaskUpdate(result);
 					return result;
 				} catch (error) {
@@ -1515,35 +1540,38 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			const initialResults = makeInitialResults(false);
-			if (hasSingle) {
-				const result = await runTask(tasks[0], signal, (update) => onUpdate?.({
-					content: [{ type: "text", text: `Agent ${tasks[0].agent} running…` }],
-					details: mkDetails([update]),
-				}));
-				return {
-					content: [{ type: "text", text: getOutcomeForParent(result) }],
-					details: mkDetails([result]),
-					isError: isFailedResult(result) || undefined,
-				};
-			}
+			return dialogs.foreground<DelegateDetails>(`Delegate ${_id}`, signal, async (onDialog, signal, waiting) => {
+				handleDialog = onDialog;
+				const initialResults = makeInitialResults(false);
+				if (hasSingle) {
+					const result = await runTask(tasks[0], signal, (update) => waiting() && onUpdate?.({
+						content: [{ type: "text", text: `Agent ${tasks[0].agent} running…` }],
+						details: mkDetails([update]),
+					}));
+					return {
+						content: [{ type: "text", text: getOutcomeForParent(result) }],
+						details: mkDetails([result]),
+						isError: isFailedResult(result) || undefined,
+					};
+				}
 
-			const allResults = initialResults;
-			const emitParallelProgress = () => {
-				if (!onUpdate) return;
-				const completed = allResults.filter((result) => result.exitCode !== -1).length;
-				onUpdate({
-					content: [{ type: "text", text: `Parallel: ${completed}/${allResults.length} done, ${allResults.length - completed} running…` }],
-					details: mkDetails([...allResults]),
-				});
-			};
-			const results = await runParallel(allResults, signal, emitParallelProgress);
-			const succeeded = results.filter((result) => !isFailedResult(result)).length;
-			return {
-				content: [{ type: "text", text: getParallelOutcome(results) }],
-				details: mkDetails(results),
-				isError: succeeded !== results.length || undefined,
-			};
+				const allResults = initialResults;
+				const emitParallelProgress = () => {
+					if (!waiting() || !onUpdate) return;
+					const completed = allResults.filter((result) => result.exitCode !== -1).length;
+					onUpdate({
+						content: [{ type: "text", text: `Parallel: ${completed}/${allResults.length} done, ${allResults.length - completed} running…` }],
+						details: mkDetails([...allResults]),
+					});
+				};
+				const results = await runParallel(allResults, signal, emitParallelProgress);
+				const succeeded = results.filter((result) => !isFailedResult(result)).length;
+				return {
+					content: [{ type: "text", text: getParallelOutcome(results) }],
+					details: mkDetails(results),
+					isError: succeeded !== results.length || undefined,
+				};
+			});
 		},
 
 		// ── Render call ────────────────────────────────────────────────────
@@ -1727,7 +1755,7 @@ export default function (pi: ExtensionAPI) {
 			"Round 0 spawns n independent solvers (diversify with models[]); an arbiter child merges all proposals and reports material disagreement as dissent notes.",
 			"With rounds > 1, a divided verdict triggers broadcast debate: each solver sees the anonymized competing proposals plus arbiter notes and revises.",
 			"Returns only the merged result and dissent notes; full child transcripts stay in the tool details.",
-			"Foreground only; nested (child) sessions cannot run consensus.",
+			"Starts in the foreground. A child dialog returns control to you. Nested sessions cannot run consensus.",
 		].join(" "),
 		promptSnippet: "Reach multi-agent consensus on a plan or answer",
 		promptGuidelines: [
@@ -1764,29 +1792,32 @@ export default function (pi: ExtensionAPI) {
 			));
 			const thinking = params.thinking ?? known.thinking;
 
-			try {
-				const details = await orchestrateConsensus({
-					agents,
-					agent: params.agent,
-					task: params.task,
-					cwd: resolved.cwd,
-					n,
-					maxRounds,
-					solverModels,
-					catalog: ctx.modelRegistry.getAll(),
-					thinking,
-					signal,
-					onPhase: onUpdate ? (text, snap) => onUpdate({ content: [{ type: "text", text }], details: snap }) : undefined,
-				});
-				const meta = `Consensus (${params.agent} × ${n}, ${details.roundsUsed} round${details.roundsUsed === 1 ? "" : "s"}): ${details.consensusReached ? "reached" : "DIVIDED"}`;
-				const body = [meta, "", details.mergedPlan || "(no merged output)", details.dissent ? `\nDissent notes:\n${details.dissent}` : ""]
-					.filter(Boolean)
-					.join("\n");
-				return { content: [{ type: "text", text: truncateForParent(body) }], details, isError: details.failed || undefined };
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				return { content: [{ type: "text", text: `Consensus failed: ${message}` }], details: undefined, isError: true };
-			}
+			return dialogs.foreground<ConsensusDetails>(`Consensus ${_id}`, signal, async (onDialog, signal, waiting) => {
+				try {
+					const details = await orchestrateConsensus({
+						agents,
+						agent: params.agent,
+						task: params.task,
+						cwd: resolved.cwd,
+						n,
+						maxRounds,
+						solverModels,
+						catalog: ctx.modelRegistry.getAll(),
+						thinking,
+						signal,
+						onDialog,
+						onPhase: onUpdate ? (text, snap) => waiting() && onUpdate({ content: [{ type: "text", text }], details: snap }) : undefined,
+					});
+					const meta = `Consensus (${params.agent} × ${n}, ${details.roundsUsed} round${details.roundsUsed === 1 ? "" : "s"}): ${details.consensusReached ? "reached" : "DIVIDED"}`;
+					const body = [meta, "", details.mergedPlan || "(no merged output)", details.dissent ? `\nDissent notes:\n${details.dissent}` : ""]
+						.filter(Boolean)
+						.join("\n");
+					return { content: [{ type: "text", text: truncateForParent(body) }], details, isError: details.failed || undefined };
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					return { content: [{ type: "text", text: `Consensus failed: ${message}` }], details: undefined, isError: true };
+				}
+			});
 		},
 
 		renderCall(args, theme) {
