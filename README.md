@@ -221,6 +221,25 @@ Interactive job viewer:
 
 Use `↑`/`↓` and Enter to select a job and view its live child output. In the output view, use `↑`/`↓`, Page Up/Down, Home/End to scroll; Escape or Left returns to the list, and Escape from the list closes the modal. The viewer is read-only: it never sends input to or cancels a child session.
 
+### Child dialogs and `delegate_reply`
+
+The agent that starts a child receives its Pi RPC dialogs. This includes the standard dialogs that `ask_user` uses in RPC mode.
+The parent answers from known information. It must ask the user for missing decisions and required approvals.
+An answer from the parent does not establish human consent. Do not send secrets through these dialogs.
+
+The first dialog releases a foreground `delegate` or `consensus` call. The same processes continue without a restart.
+Pi delivers later dialogs and the final result as session messages. Background jobs use session messages for all dialogs.
+Each request has a unique ID. For example:
+
+```json
+{ "requestId": "<request ID>", "value": "Blue" }
+```
+
+Use the exact option label for `select`. Use a text value for `input` or `editor`.
+Use `confirmed: true` or `confirmed: false` for `confirm`. Use `cancelled: true` to dismiss any dialog.
+The parent cancels unanswered requests after five minutes or at the child's shorter timeout.
+This mechanism does not handle custom TUI components or terminal prompts from shell commands.
+
 ### `consensus`
 
 Have several solvers work the same task independently, then merge their answers into one stable result:
@@ -237,7 +256,7 @@ Have several solvers work the same task independently, then merge their answers 
 
 Round 0 spawns `n` independent solvers (2–5, default 3). An arbiter child then merges all proposals into one result and reports material disagreement as dissent notes. With `rounds > 1` (max 3), a divided verdict triggers a broadcast debate round: every solver receives the anonymized competing proposals plus the arbiter's notes and produces a revised proposal; the arbiter merges again. The loop stops as soon as the arbiter reports consensus or the rounds budget is spent.
 
-The parent receives only the merged result and the dissent notes; per-child transcripts stay in the tool details. Each round costs `n + 1` model calls, so keep `n` small unless the stakes justify more. `models` cycles per solver — diverse models make consensus more meaningful. `thinking` applies to solvers and the arbiter. `cwd` sets the working directory for all children. Consensus runs in the foreground only and cannot run inside a delegated child session.
+The parent receives only the merged result and the dissent notes; per-child transcripts stay in the tool details. Each round costs `n + 1` model calls, so keep `n` small unless the stakes justify more. `models` cycles per solver — diverse models make consensus more meaningful. `thinking` applies to solvers and the arbiter. `cwd` sets the working directory for all children. Consensus starts in the foreground and cannot run inside a delegated child session.
 
 Slash command equivalent:
 

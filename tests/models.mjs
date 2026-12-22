@@ -112,6 +112,69 @@ try {
 		assert.match(changed.content[0].text, /disabled/);
 		assert.equal(fs.readFileSync(log, "utf8").trim().split("\n").length, beforeArbiter + 2);
 		checks++; console.log(`ok ${checks} - standard/heavy tiers, enabled fallback and pre-arbiter policy reload`);
+		fs.writeFileSync(fake, `
+			const emit = event => console.log(JSON.stringify(event));
+			const ask = (method, extra = {}) => emit({ type: 'extension_ui_request', id: 'shared', method, title: method, ...extra });
+			let task;
+			require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+				const msg = JSON.parse(line);
+				if (msg.type === 'prompt') {
+					emit({ type: 'response', id: msg.id, success: true });
+					task = msg.message.slice(6);
+					ask('notify');
+					if (task.includes('consensus-test')) {
+						task = task.startsWith('You are the arbiter') ? 'arbiter' : 'solver';
+						return ask('input');
+					}
+					if (task === 'timeout') return ask('editor', { timeout: 100 });
+					return ask(task, { options: ['A', 'B'] });
+				}
+				if (msg.type !== 'extension_ui_response' || msg.id !== 'shared') process.exit(1);
+				if (msg.value === 'B') return ask('input');
+				const text = task + ':' + (msg.value ?? msg.confirmed ?? (msg.cancelled && 'cancelled'));
+				emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } });
+				emit({ type: 'agent_settled' });
+			});`);
+		const messages = [];
+		let receive;
+		pi.sendMessage = (msg, opts) => {
+			assert.equal(opts.triggerTurn, true);
+			if (receive) { receive(msg); receive = undefined; }
+			else messages.push(msg);
+		};
+		const next = () => messages.shift() ?? new Promise(resolve => { receive = resolve; });
+		const parse = text => JSON.parse(text.split('\n').at(-1));
+		const reply = (requestId, answer) => call('delegate_reply', { requestId, ...answer });
+		const watchdog = setTimeout(() => { throw new Error('Dialog test stalled'); }, 5000);
+		const started = await call('delegate', { agent: 'scout', task: 'select' });
+		const first = parse(started.content[0].text);
+		assert.equal(first.method, 'select');
+		await assert.rejects(reply(first.requestId, { value: 'bad' }), /exact option/);
+		await reply(first.requestId, { value: 'B' });
+		const second = parse((await next()).content);
+		assert.equal(second.method, 'input');
+		await assert.rejects(reply(first.requestId, { value: 'A' }), /expired/);
+		await reply(second.requestId, { value: 'answer' });
+		assert.match((await next()).content, /select:answer/);
+		checks++; console.log(`ok ${checks} - foreground release, selection validation, follow-up input and stale reply`);
+		await call('delegate', { background: true, tasks: ['confirm', 'editor'].map(task => ({ agent: 'scout', task })) });
+		const requests = [parse((await next()).content), parse((await next()).content)];
+		for (const req of requests.reverse()) await reply(req.requestId, req.method === 'confirm' ? { confirmed: false } : { cancelled: true });
+		const completion = await next();
+		assert.match(completion.content, /confirm:false/);
+		assert.match(completion.content, /editor:cancelled/);
+		checks++; console.log(`ok ${checks} - concurrent children reuse RPC IDs without crossing replies`);
+		const timed = await call('delegate', { agent: 'scout', task: 'timeout' });
+		assert.match((await next()).content, /timeout:cancelled/);
+		await assert.rejects(reply(parse(timed.content[0].text).requestId, { value: 'late' }), /expired/);
+		checks++; console.log(`ok ${checks} - timeout cancels an unanswered child dialog`);
+		const consensus = await call('consensus', { agent: 'scout', task: 'consensus-test', n: 2 });
+		await reply(parse(consensus.content[0].text).requestId, { value: 'one' });
+		await reply(parse((await next()).content).requestId, { value: 'two' });
+		await reply(parse((await next()).content).requestId, { value: 'merged' });
+		assert.match((await next()).content, /arbiter:merged/);
+		clearTimeout(watchdog);
+		checks++; console.log(`ok ${checks} - consensus solvers and arbiter resume after replies`);
 	} finally { process.argv[1] = oldArgv; }
 
 	initTheme();
