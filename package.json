@@ -8,6 +8,7 @@
   "type": "module",
   "files": [
     "index.ts",
+    "dialogs.ts",
     "model-policy.ts",
     "model-picker.ts",
     "agents",
