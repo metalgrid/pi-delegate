@@ -56,6 +56,10 @@ Invoke it explicitly with:
 
 The skill requires implementation and corrective workers to run as background delegates. While they run, the lead stays in stand-by and resumes review when the extension reports completion. Worktree creation, integration, cleanup, and history rewriting remain the lead's responsibility; the skill requires explicit safety checks before destructive or shared-history operations.
 
+## Swarm workflow
+
+Use `/skill:swarm` for parallel work when the parent can continue a separate task. The parent assigns named workers, routes discoveries and verifies the combined result. Use `/skill:team-lead` for formal review stages.
+
 ## Configure agents
 
 The bundled profiles work out of the box. Add or customize profiles in `~/.pi/agent/agents/`; each profile is a Markdown file with YAML-like frontmatter followed by the agent's system prompt:
@@ -177,6 +181,32 @@ Set `thinking` to pin a child's reasoning effort; per-task values override the t
 
 Each background child sends its result to the parent as soon as it finishes and triggers a new turn. Parallel reports include the child ID and finished count. The last report includes the final job status without repeating earlier results. The parent agent should continue independent work or end its response instead of polling with `delegate_status`, `sleep`, or wait loops.
 
+### Retain and resume a worker
+
+Set `"background": true` and `"retain": true` on a delegate call to keep each successful worker's conversation for 15 minutes. The worker process exits and releases its slot. Pi stores the conversation, including tool output, in a private temporary directory. Leave retention off for sensitive work.
+
+Call `delegate_resume` with the original job ID and worker name or child ID:
+
+```json
+{
+  "jobId": "delegate-...",
+  "childId": "api",
+  "task": "Fix the missing validation and rerun the handler tests."
+}
+```
+
+The follow-up uses the same queue, working directory, model policy and conversation. It replaces that worker's latest result in the job. The previous completion message remains in the parent session. Each success restarts the idle timer. Failed and terminated workers cannot resume. Pi removes retained sessions on expiry or normal parent shutdown. A crash can leave temporary files behind.
+
+### Worker reports
+
+Background workers can call `delegate_report` before they finish:
+
+```json
+{ "type": "discovery", "message": "The storage interface already supports transactions." }
+```
+
+A `discovery` or `blocker` starts a parent turn. A `progress` update only changes the latest report in the jobs viewer. Reports do not pause workers or grant approval. Use a dialog for questions that require an answer.
+
 ### `delegate_message`
 
 Each background child receives a stable child ID when the job starts. Use the generated ID or the worker name as `childId` in `delegate_message` and `delegate_terminate`. Only active workers accept these commands. The parent can send one active child a new instruction:
@@ -272,7 +302,7 @@ Defaults are `architect`, `n 3`, `rounds 1`. The command instructs the agent to 
 
 ## How it works
 
-Children inherit the parent's environment, normal extension discovery, and skill discovery, and run in the resolved child working directory. They run in RPC mode without saving a session so background children can receive steering messages. The selected agent prompt is written to a permission-restricted temporary file and passed through `--append-system-prompt`; the file is removed when the child exits.
+Children inherit the parent's environment, normal extension discovery, and skill discovery, and run in the resolved child working directory. They run in RPC mode. By default, they do not save sessions. The selected agent prompt is written to a permission-restricted temporary file and passed through `--append-system-prompt`; the file is removed when the child exits.
 
 Child output returned to the parent is capped to keep the parent context manageable. The complete captured child transcript remains available in the tool details and expanded TUI view.
 
