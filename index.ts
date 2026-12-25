@@ -85,6 +85,7 @@ interface UsageStats {
 }
 
 interface TaskResult {
+	name?: string;
 	agent: string;
 	task: string;
 	cwd: string;
@@ -105,6 +106,7 @@ interface ChildSession {
 }
 
 interface ResolvedTask {
+	name?: string;
 	agent: string;
 	task: string;
 	model: string;
@@ -476,12 +478,16 @@ function getCollapsedOutcome(r: TaskResult): string {
 	return getOutcomeForParent(r, COLLAPSED_OUTCOME_CAP_BYTES);
 }
 
+function workerLabel(worker: { agent: string; name?: string }): string {
+	return worker.name ? `${worker.name} / ${worker.agent}` : worker.agent;
+}
+
 function getParallelOutcome(results: TaskResult[]): string {
 	const ok = results.filter((r) => !isFailedResult(r)).length;
 	const perTaskOutputCap = Math.max(1024, Math.floor(PARENT_OUTPUT_CAP_BYTES / Math.max(results.length, 1)));
 	const outcomes = results.map((r) => {
 		const status = isFailedResult(r) ? "failed" : "succeeded";
-		return `### [${r.agent}] ${status}\n\n${getOutcomeForParent(r, perTaskOutputCap)}`;
+		return `### [${workerLabel(r)}] ${status}\n\n${getOutcomeForParent(r, perTaskOutputCap)}`;
 	});
 	return truncateForParent(`Parallel: ${ok}/${results.length} succeeded\n\n${outcomes.join("\n\n---\n\n")}`);
 }
@@ -526,11 +532,11 @@ function getJobViewerLines(job: BackgroundJob): JobViewerLine[] {
 
 		const failed = isFailedResult(result);
 		const running = result.exitCode === -1;
-		const status = running ? "running" : failed ? "failed" : "completed";
+		const status = running ? (result.childId && job.children.has(result.childId) ? "running" : "pending") : failed ? "failed" : "completed";
 		const tone = running ? "warning" : failed ? "error" : "success";
 		const icon = running ? "⏳" : failed ? "✗" : "✓";
 		lines.push({ text: `${icon} ${result.agent} · ${status}`, tone });
-		if (result.childId) addJobViewerBlock(lines, `Child: ${result.childId}`, "dim");
+		if (result.childId) addJobViewerBlock(lines, `Child: ${result.childId}${result.name ? ` (${result.name})` : ""}`, "dim");
 		addJobViewerBlock(lines, `Directory: ${result.cwd}`, "dim");
 		addJobViewerBlock(lines, `Task: ${result.task}`, "dim");
 
@@ -703,7 +709,7 @@ class BackgroundJobsViewer {
 		const result = job.results[0];
 		if (!result) return "single task";
 		const task = result.task.replace(/\s+/g, " ").trim();
-		return `${result.agent} · ${task}`;
+		return `${workerLabel(result)} · ${task}`;
 	}
 
 	private renderList(width: number, jobs: BackgroundJob[]): string[] {
@@ -1047,6 +1053,44 @@ async function runAgent(
 
 // ─── Concurrency helper ─────────────────────────────────────────────────────
 
+function createWorkerQueue() {
+	let available = MAX_CONCURRENCY;
+	const queue = new Set<() => void>();
+
+	return async (signal: AbortSignal | undefined, start: () => Promise<TaskResult>): Promise<TaskResult> => {
+		signal?.throwIfAborted();
+		if (available > 0) {
+			available--;
+		} else {
+			await new Promise<void>((resolve, reject) => {
+				const admit = () => {
+					signal?.removeEventListener("abort", cancel);
+					resolve();
+				};
+				const cancel = () => {
+					queue.delete(admit);
+					reject(signal?.reason);
+				};
+				queue.add(admit);
+				signal?.addEventListener("abort", cancel, { once: true });
+			});
+		}
+		try {
+			signal?.throwIfAborted();
+			return await start();
+		} finally {
+			// Transfer the slot directly so new arrivals cannot bypass the queue.
+			const next = queue.values().next().value;
+			if (next) {
+				queue.delete(next);
+				next();
+			} else {
+				available++;
+			}
+		}
+	};
+}
+
 async function mapConcurrent<T, R>(items: T[], n: number, fn: (item: T, i: number) => Promise<R>): Promise<R[]> {
 	if (!items.length) return [];
 	const limit = Math.max(1, Math.min(n, items.length));
@@ -1155,6 +1199,7 @@ function sumUsage(results: TaskResult[]): UsageStats {
 }
 
 async function orchestrateConsensus(opts: {
+	schedule: ReturnType<typeof createWorkerQueue>;
 	agents: AgentConfig[];
 	agent: string;
 	task: string;
@@ -1196,7 +1241,7 @@ async function orchestrateConsensus(opts: {
 	const viable = (rs: TaskResult[]) => rs.filter((r) => !isFailedResult(r) && proposalText(r));
 
 	const spawnJudge = async () => {
-		const judge = await runAgent(cwd, agents, agent, judgeTaskPrompt(task, texts), solverModels[0] ?? "", opts.catalog, thinking, signal, undefined, () => undefined, opts.onDialog);
+		const judge = await opts.schedule(signal, () => runAgent(cwd, agents, agent, judgeTaskPrompt(task, texts), solverModels[0] ?? "", opts.catalog, thinking, signal, undefined, () => undefined, opts.onDialog));
 		children.push(judge);
 		return judge;
 	};
@@ -1205,7 +1250,7 @@ async function orchestrateConsensus(opts: {
 	const runSolvers = async (prompts: string[]) => {
 		generation++;
 		const results = await mapConcurrent(prompts, MAX_CONCURRENCY, (prompt, i) =>
-			runAgent(cwd, agents, agent, prompt, solverModels[i] ?? solverModels[0] ?? "", opts.catalog, thinking, signal, undefined, () => undefined, opts.onDialog),
+			opts.schedule(signal, () => runAgent(cwd, agents, agent, prompt, solverModels[i] ?? solverModels[0] ?? "", opts.catalog, thinking, signal, undefined, () => undefined, opts.onDialog)),
 		);
 		children.push(...results);
 		const ok = viable(results).map(proposalText);
@@ -1254,6 +1299,7 @@ const ThinkingLevelParam = Type.Union(
 );
 
 const TaskItem = Type.Object({
+	name: Type.Optional(Type.String({ description: "Unique worker name within this job. Use it as childId for messages or termination." })),
 	agent: Type.String({ description: "Agent name" }),
 	task: Type.String({ description: "Task description" }),
 	model: Type.Optional(Type.String({ description: "Model override for this task (e.g. 'provider/model-id')." })),
@@ -1283,14 +1329,14 @@ const ConsensusParams = Type.Object({
 
 const DelegateMessageParams = Type.Object({
 	jobId: Type.String({ description: "Background job ID." }),
-	childId: Type.String({ description: "Target child ID reported when the background job starts." }),
+	childId: Type.String({ description: "Child ID or worker name within the job." }),
 	message: Type.String({ description: "Instruction to send to the child." }),
 	delivery: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("followUp")], { description: "Deliver after the current turn or after the child settles; defaults to steer." })),
 });
 
 const DelegateTerminateParams = Type.Object({
 	jobId: Type.String({ description: "Background job ID." }),
-	childId: Type.String({ description: "Active child ID reported when the background job starts." }),
+	childId: Type.String({ description: "Active child ID or worker name within the job." }),
 });
 
 const DelegateStatusParams = Type.Object({
@@ -1306,6 +1352,7 @@ export default function (pi: ExtensionAPI) {
 	if (depth >= MAX_DELEGATION_DEPTH) return;
 
 	const dialogs = registerDialogs(pi);
+	const schedule = createWorkerQueue();
 	const backgroundJobs = new Map<string, BackgroundJob>();
 	let acceptingBackgroundCompletions = true;
 
@@ -1334,10 +1381,10 @@ export default function (pi: ExtensionAPI) {
 		label: "Delegate",
 		description: [
 			"Delegate tasks to specialized subagents with isolated context.",
-			"Modes: single (agent + task) or parallel (tasks array, max 4 concurrent; extra tasks are queued).",
+			"Modes: single (agent + task) or parallel (tasks array, delegate and consensus share 4 worker slots per session; extra tasks wait).",
 			"Each parallel task may specify its own model; a top-level model is the default for tasks without one.",
 			"thinking may be set per task or top-level (off|minimal|low|medium|high|xhigh|max); without it children start at pi's configured default thinking level, not the parent's current level.",
-			"Set background: true to start work without blocking; it returns a job ID and auto-reports completion to the parent session.",
+			"Set background: true to start work without blocking; it returns a job ID and reports each child's result as soon as it finishes to the parent session.",
 			"Nested delegation is background-only and capped at two levels.",
 		].join(" "),
 		promptSnippet: "Delegate tasks to specialized subagents with isolated context",
@@ -1347,7 +1394,7 @@ export default function (pi: ExtensionAPI) {
 			"Use parallel mode when multiple tasks are independent; tasks beyond the concurrency limit are queued.",
 			"Set tasks[].model to choose a model for a specific parallel task; use top-level model as the batch default.",
 			"Set thinking for tasks that need more or less reasoning effort; per-task thinking overrides the top-level value.",
-			"After starting delegate with background: true, do not poll with delegate_status, bash sleep, wait loops, or repeated status checks. Continue independent work or end the response; the completion message will automatically trigger a new turn.",
+			"After starting delegate with background: true, do not poll with delegate_status, bash sleep, wait loops, or repeated status checks. Continue independent work or end the response; each child completion triggers a new turn. Check the finished count before treating the job as complete.",
 		],
 		parameters: DelegateParams,
 
@@ -1402,10 +1449,21 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const rawTasks = hasSingle
-				? [{ agent: params.agent!, task: params.task!, model: undefined, thinking: undefined, cwd: undefined }]
+				? [{ name: undefined, agent: params.agent!, task: params.task!, model: undefined, thinking: undefined, cwd: undefined }]
 				: params.tasks!;
 			const tasks: ResolvedTask[] = [];
+			const names = new Set<string>();
 			for (const task of rawTasks) {
+				if (task.name !== undefined) {
+					if (!/^[a-zA-Z0-9_-]+$/.test(task.name) || names.has(task.name)) {
+						return {
+							content: [{ type: "text", text: "Worker names must be unique within a job. Use only letters, digits, underscores and hyphens." }],
+							details: mkDetails([]),
+							isError: true,
+						};
+					}
+					names.add(task.name);
+				}
 				const requestedCwd = task.cwd?.trim() ? task.cwd : params.cwd;
 				const resolved = resolveChildCwd(ctx.cwd, requestedCwd);
 				if (!resolved.cwd) {
@@ -1416,6 +1474,7 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 				tasks.push({
+					name: task.name,
 					agent: task.agent,
 					task: task.task,
 					model: policy.resolve(modelFor(task.agent, task.model)),
@@ -1425,9 +1484,10 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const makeInitialResults = (withChildIds: boolean, jobId?: string) =>
-				tasks.map((task, index) =>
-					makePendingResult(task.agent, task.task, task.cwd, task.model, withChildIds ? `${jobId}:${index + 1}` : undefined, task.thinking),
-				);
+				tasks.map((task, index) => ({
+					...makePendingResult(task.agent, task.task, task.cwd, task.model, withChildIds ? `${jobId}:${index + 1}` : undefined, task.thinking),
+					name: task.name,
+				}));
 
 			let handleDialog = dialogs.background;
 			const runTask = async (
@@ -1438,14 +1498,17 @@ export default function (pi: ExtensionAPI) {
 				onSettled?: () => void,
 			): Promise<TaskResult> => {
 				try {
-					const result = await runAgent(task.cwd, agents, task.agent, task.task, task.model, ctx.modelRegistry.getAll(), task.thinking, runSignal, (partial: any) => {
+					const result = await schedule(runSignal, () => runAgent(task.cwd, agents, task.agent, task.task, task.model, ctx.modelRegistry.getAll(), task.thinking, runSignal, (partial: any) => {
 						const update = partial.details?.results[0] as TaskResult | undefined;
-						if (update) onTaskUpdate(update);
-					}, (results) => mkDetails(results), handleDialog, task.childId, onReady, onSettled);
+						if (update) onTaskUpdate({ ...update, name: task.name });
+					}, (results) => mkDetails(results), handleDialog, task.childId, onReady, onSettled));
+					result.name = task.name;
 					onTaskUpdate(result);
 					return result;
 				} catch (error) {
 					const failed = makePendingResult(task.agent, task.task, task.cwd, task.model, task.childId, task.thinking);
+					failed.name = task.name;
+					if (runSignal?.aborted) failed.stopReason = "aborted";
 					failed.exitCode = 1;
 					failed.errorMessage = error instanceof Error ? error.message : String(error);
 					onTaskUpdate(failed);
@@ -1459,6 +1522,7 @@ export default function (pi: ExtensionAPI) {
 				onProgress?: () => void,
 				onChildReady?: (task: ResolvedTask, child: ChildSession) => void,
 				onChildSettled?: (task: ResolvedTask) => void,
+				onFinished?: (result: TaskResult) => void,
 			): Promise<TaskResult[]> =>
 				mapConcurrent(tasks, MAX_CONCURRENCY, async (task, index) => {
 					task.childId = results[index].childId;
@@ -1466,6 +1530,7 @@ export default function (pi: ExtensionAPI) {
 						results[index] = update;
 						onProgress?.();
 					}, (child) => onChildReady?.(task, child), () => onChildSettled?.(task));
+					onFinished?.(result);
 					return result;
 				});
 
@@ -1484,58 +1549,44 @@ export default function (pi: ExtensionAPI) {
 				};
 				backgroundJobs.set(id, job);
 
-				const updateResult = (index: number, update: TaskResult) => {
-					job.results[index] = update;
-					if (update.exitCode !== -1 && update.childId) job.children.delete(update.childId);
-				};
-				const registerChild = (task: ResolvedTask, child: ChildSession) => {
-					if (task.childId) job.children.set(task.childId, child);
-				};
-				void (async () => {
-					if (hasSingle) {
-						job.results[0] = await runTask(
-							tasks[0],
-							job.controller.signal,
-							(update) => updateResult(0, update),
-							(child) => registerChild(tasks[0], child),
-							() => {
-								if (tasks[0].childId) job.children.delete(tasks[0].childId);
-							},
-						);
-					} else {
-						job.results = await runParallel(
-							job.results,
-							job.controller.signal,
-							undefined,
-							registerChild,
-							(task) => {
-								if (task.childId) job.children.delete(task.childId);
-							},
-						);
-					}
-					job.status = job.controller.signal.aborted ? "aborted" : job.results.every((result) => !isFailedResult(result)) ? "completed" : "failed";
-					job.children.clear();
-					job.finishedAt = Date.now();
+				let finished = 0;
+				void runParallel(
+					job.results,
+					job.controller.signal,
+					undefined,
+					(task, child) => job.children.set(task.childId!, child),
+					(task) => job.children.delete(task.childId!),
+					(result) => {
+						if (result.childId) job.children.delete(result.childId);
+						finished++;
+						if (finished === tasks.length) {
+							job.status = job.controller.signal.aborted ? "aborted" : job.results.some(isFailedResult) ? "failed" : "completed";
+							job.finishedAt = Date.now();
+						}
+						if (!acceptingBackgroundCompletions) return;
+						const outcome = result.stopReason === "aborted" ? "aborted" : isFailedResult(result) ? "failed" : "completed";
+						const header = hasSingle
+							? `Background job ${job.id} ${job.status}.`
+							: `Background job ${job.id} ${job.status} (${finished}/${tasks.length} finished). Child ${result.childId} (${workerLabel(result)}) ${outcome}.`;
+						try {
+							pi.sendMessage(
+								{
+									customType: "delegate-background",
+									content: `${header}\n\n${getOutcomeForParent(result)}`,
+									display: true,
+									details: toDetails({ ...job, results: [result] }),
+								},
+								{ deliverAs: "steer", triggerTurn: true },
+							);
+						} catch {
+							// The parent session can end before delivery.
+						}
+					},
+				);
 
-					if (!acceptingBackgroundCompletions) return;
-					try {
-						pi.sendMessage(
-							{
-								customType: "delegate-background",
-								content: `Background job ${job.id} ${job.status}.\n\n${backgroundSummary(job)}`,
-								display: true,
-								details: toDetails(job),
-							},
-							{ deliverAs: "steer", triggerTurn: true },
-						);
-					} catch {
-						// The parent session may have ended between the completion check and injection.
-					}
-				})();
-
-				const targets = initialResults.map((result) => `${result.childId} (${result.agent})`).join(", ");
+				const targets = initialResults.map((result) => `${result.childId} (${workerLabel(result)})`).join(", ");
 				return {
-					content: [{ type: "text", text: `Started background job ${job.id}. Target child IDs: ${targets}. Use delegate_message to steer an active child; do not poll the job. Completion will be delivered automatically and trigger a new turn.` }],
+					content: [{ type: "text", text: `Started background job ${job.id}. Target child IDs: ${targets}. Use delegate_message to steer an active child; do not poll the job. Each child reports its result automatically and triggers a new turn.` }],
 					details: toDetails(job),
 				};
 			}
@@ -1584,7 +1635,7 @@ export default function (pi: ExtensionAPI) {
 				if (args.thinking) t += theme.fg("dim", ` thinking:${args.thinking}`);
 				for (const task of tasks.slice(0, 3)) {
 					const p = task.task.length > 40 ? task.task.slice(0, 40) + "…" : task.task;
-					t += `\n  ${theme.fg("accent", task.agent)}${theme.fg("dim", ` ${p}`)}`;
+					t += `\n  ${theme.fg("accent", workerLabel(task))}${theme.fg("dim", ` ${p}`)}`;
 				}
 				if (tasks.length > 3) t += `\n  ${theme.fg("muted", `… +${tasks.length - 3} more`)}`;
 				return new Text(t, 0, 0);
@@ -1699,7 +1750,7 @@ export default function (pi: ExtensionAPI) {
 					c.addChild(new Spacer(1));
 					c.addChild(
 						new Text(
-							`${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${ri}${theme.fg("dim", ` → ${fmtModelLabel(r)}`)}`,
+							`${theme.fg("muted", "─── ")}${theme.fg("accent", workerLabel(r))} ${ri}${theme.fg("dim", ` → ${fmtModelLabel(r)}`)}`,
 							0,
 							0,
 						),
@@ -1735,7 +1786,7 @@ export default function (pi: ExtensionAPI) {
 				const rFailed = isFailedResult(r);
 				const ri = rRunning ? theme.fg("warning", "⏳") : rFailed ? theme.fg("error", "✗") : theme.fg("success", "✓");
 				const outcomeColor = rRunning ? "muted" : rFailed ? "error" : "toolOutput";
-				t += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${ri}${theme.fg("dim", ` → ${fmtModelLabel(r)}`)}`;
+				t += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", workerLabel(r))} ${ri}${theme.fg("dim", ` → ${fmtModelLabel(r)}`)}`;
 				t += `\n${theme.fg(outcomeColor, getCollapsedOutcome(r))}`;
 			}
 			if (!isRunning) {
@@ -1795,6 +1846,7 @@ export default function (pi: ExtensionAPI) {
 			return dialogs.foreground<ConsensusDetails>(`Consensus ${_id}`, signal, async (onDialog, signal, waiting) => {
 				try {
 					const details = await orchestrateConsensus({
+						schedule,
 						agents,
 						agent: params.agent,
 						task: params.task,
@@ -1873,7 +1925,7 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Send an instruction to an active background delegate child",
 		promptGuidelines: [
 			"Use delegate_message only to steer an active background child when new information materially affects its task.",
-			"Target exactly one child using the job ID and child ID returned by delegate.",
+			"Target exactly one child using the job ID and child ID or worker name.",
 		],
 		parameters: DelegateMessageParams,
 		async execute(_id, params): Promise<ToolResult<ChildActionDetails>> {
@@ -1885,7 +1937,8 @@ export default function (pi: ExtensionAPI) {
 					isError: true,
 				};
 			}
-			const child = job.children.get(params.childId);
+			const childId = job.results.find(result => result.name === params.childId)?.childId ?? params.childId;
+			const child = job.children.get(childId);
 			if (!child) {
 				return {
 					content: [{ type: "text", text: `Child ${params.childId} is not active in background job ${params.jobId}.` }],
@@ -1916,7 +1969,7 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Terminate an active background delegate child",
 		promptGuidelines: [
 			"Use delegate_terminate only when explicitly asked to stop an active background child or when continuing it would be harmful or wasteful.",
-			"Target exactly one active child using the job ID and child ID returned by delegate.",
+			"Target exactly one active child using the job ID and child ID or worker name.",
 		],
 		parameters: DelegateTerminateParams,
 		async execute(_id, params): Promise<ToolResult<ChildActionDetails>> {
@@ -1928,7 +1981,8 @@ export default function (pi: ExtensionAPI) {
 					isError: true,
 				};
 			}
-			const child = job.children.get(params.childId);
+			const childId = job.results.find(result => result.name === params.childId)?.childId ?? params.childId;
+			const child = job.children.get(childId);
 			if (!child) {
 				return {
 					content: [{ type: "text", text: `Child ${params.childId} is not active in background job ${params.jobId}.` }],
@@ -1943,7 +1997,7 @@ export default function (pi: ExtensionAPI) {
 					isError: true,
 				};
 			}
-			job.children.delete(params.childId);
+			job.children.delete(childId);
 			return {
 				content: [{ type: "text", text: `Terminating ${params.childId}.` }],
 				details: { jobId: job.id, childId: params.childId },

@@ -129,6 +129,7 @@ try {
 					if (task === 'timeout') return ask('editor', { timeout: 100 });
 					return ask(task, { options: ['A', 'B'] });
 				}
+				if (msg.type === 'steer') return emit({ type: 'response', id: msg.id, success: msg.message === task });
 				if (msg.type !== 'extension_ui_response' || msg.id !== 'shared') process.exit(1);
 				if (msg.value === 'B') return ask('input');
 				const text = task + ':' + (msg.value ?? msg.confirmed ?? (msg.cancelled && 'cancelled'));
@@ -159,10 +160,18 @@ try {
 		checks++; console.log(`ok ${checks} - foreground release, selection validation, follow-up input and stale reply`);
 		await call('delegate', { background: true, tasks: ['confirm', 'editor'].map(task => ({ agent: 'scout', task })) });
 		const requests = [parse((await next()).content), parse((await next()).content)];
-		for (const req of requests.reverse()) await reply(req.requestId, req.method === 'confirm' ? { confirmed: false } : { cancelled: true });
+		await reply(requests.find(req => req.method === 'editor').requestId, { cancelled: true });
+		const early = await next();
+		assert.equal(early.details.background.status, 'running');
+		assert.equal(early.details.results.length, 1);
+		assert.match(early.details.results[0].childId, /:2$/);
+		assert.match(early.content, /editor:cancelled/);
+		await reply(requests.find(req => req.method === 'confirm').requestId, { confirmed: false });
 		const completion = await next();
+		assert.equal(completion.details.background.status, 'completed');
 		assert.match(completion.content, /confirm:false/);
-		assert.match(completion.content, /editor:cancelled/);
+		assert.doesNotMatch(completion.content, /editor:cancelled/);
+		checks++; console.log(`ok ${checks} - each background child reports once without waiting for siblings`);
 		checks++; console.log(`ok ${checks} - concurrent children reuse RPC IDs without crossing replies`);
 		const timed = await call('delegate', { agent: 'scout', task: 'timeout' });
 		assert.match((await next()).content, /timeout:cancelled/);
@@ -173,8 +182,48 @@ try {
 		await reply(parse((await next()).content).requestId, { value: 'two' });
 		await reply(parse((await next()).content).requestId, { value: 'merged' });
 		assert.match((await next()).content, /arbiter:merged/);
-		clearTimeout(watchdog);
 		checks++; console.log(`ok ${checks} - consensus solvers and arbiter resume after replies`);
+		const worker = (name, task = 'input') => ({ name, task, agent: 'scout' });
+		for (const names of [['api', 'api'], [''], ['bad:name']]) {
+			const invalid = await call('delegate', { background: true, tasks: names.map(name => worker(name)) });
+			assert.equal(invalid.isError, true);
+		}
+		const full = await call('delegate', { background: true, tasks: [
+			worker('api', 'confirm'), worker('storage'), worker('tests'), worker('review'),
+		] });
+		const jobId = full.details.background.id;
+		const held = [];
+		for (let i = 0; i < 4; i++) held.push(parse((await next()).content));
+		const steer = (jobId, childId, message) => call('delegate_message', { jobId, childId, message });
+		assert.match(full.content[0].text, /storage/);
+		assert.ok(!(await steer(jobId, 'api', 'confirm')).isError);
+		assert.ok(!(await steer(jobId, full.details.results[1].childId, 'input')).isError);
+		for (const tool of ['delegate', 'consensus']) {
+			const controller = new AbortController();
+			const pending = tools.get(tool).execute('test', { agent: 'scout', task: 'input' }, controller.signal, undefined, ctx);
+			controller.abort();
+			const cancelled = await pending;
+			assert.equal(cancelled.isError, true);
+			if (tool === 'delegate') assert.equal(cancelled.details.results[0].stopReason, 'aborted');
+		}
+		checks++; console.log(`ok ${checks} - queued foreground and consensus calls cancel while all slots are busy`);
+		const queued = await call('delegate', { background: true, tasks: [worker('api')] });
+		const queuedId = queued.details.background.id;
+		assert.equal((await steer(queuedId, 'api', 'input')).isError, true);
+		assert.ok(!(await call('delegate_terminate', { jobId, childId: 'api' })).isError);
+		const stopped = await next();
+		assert.equal(stopped.details.results[0].name, 'api');
+		assert.equal(stopped.details.results[0].stopReason, 'aborted');
+		const admitted = parse((await next()).content);
+		assert.ok(!(await steer(queuedId, 'api', 'input')).isError);
+		await reply(admitted.requestId, { value: 'ready' });
+		assert.equal((await next()).details.background.id, queuedId);
+		for (const req of held.filter(req => req.method === 'input')) {
+			await reply(req.requestId, { value: 'done' });
+			assert.equal((await next()).details.background.id, jobId);
+		}
+		checks++; console.log(`ok ${checks} - named steering, termination, validation and shared slots across jobs`);
+		clearTimeout(watchdog);
 	} finally { process.argv[1] = oldArgv; }
 
 	initTheme();
