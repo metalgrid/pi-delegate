@@ -121,6 +121,18 @@ try {
 				if (msg.type === 'prompt') {
 					emit({ type: 'response', id: msg.id, success: true });
 					task = msg.message.slice(6);
+					if (task.startsWith('retain-')) {
+						const fs = require('node:fs');
+						const dir = process.argv[process.argv.indexOf('--session-dir') + 1];
+						const file = dir + '/worker.jsonl';
+						if (task === 'retain-first') fs.writeFileSync(file, 'original');
+						const text = fs.readFileSync(file, 'utf8') + ':' + dir;
+						for (const type of ['progress', 'discovery', 'blocker', 'progress']) {
+							emit({ type: 'tool_execution_end', toolName: 'delegate_report', result: { details: { type, message: task } } });
+						}
+						emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } });
+						return emit({ type: 'agent_settled' });
+					}
 					ask('notify');
 					if (task.includes('consensus-test')) {
 						task = task.startsWith('You are the arbiter') ? 'arbiter' : 'solver';
@@ -218,11 +230,51 @@ try {
 		assert.ok(!(await steer(queuedId, 'api', 'input')).isError);
 		await reply(admitted.requestId, { value: 'ready' });
 		assert.equal((await next()).details.background.id, queuedId);
+		assert.equal(stopped.details.background.status, 'running');
+		let finished = 1;
 		for (const req of held.filter(req => req.method === 'input')) {
 			await reply(req.requestId, { value: 'done' });
-			assert.equal((await next()).details.background.id, jobId);
+			const sibling = await next();
+			assert.equal(sibling.details.background.id, jobId);
+			assert.equal(sibling.details.background.status, ++finished === 4 ? 'failed' : 'running');
 		}
+		checks++; console.log(`ok ${checks} - successful siblings do not hide an earlier worker failure`);
 		checks++; console.log(`ok ${checks} - named steering, termination, validation and shared slots across jobs`);
+		await assert.rejects(call('delegate', { agent: 'scout', task: 'test', retain: true }), /background/);
+		await assert.rejects(call('delegate_resume', { jobId: queuedId, childId: 'api', task: 'test' }), /not available/);
+		const realTimeout = globalThis.setTimeout;
+		let expire;
+		globalThis.setTimeout = (fn, delay, ...args) => {
+			if (delay === 900000) expire = fn;
+			return realTimeout(fn, delay, ...args);
+		};
+		try {
+			const retained = await call('delegate', { background: true, retain: true, tasks: [worker('api', 'retain-first')] });
+			const follow = { jobId: retained.details.background.id, childId: 'api', task: 'retain-next' };
+			const receiveRun = async () => {
+				for (const type of ['discovery', 'blocker']) {
+					const event = await next();
+					assert.equal(event.customType, 'delegate-report');
+					assert.equal(event.details.report.type, type);
+					assert.equal(event.details.jobId, follow.jobId);
+				}
+				const done = await next();
+				assert.equal(done.customType, 'delegate-background');
+				assert.equal(done.details.results[0].report.type, 'progress');
+				assert.ok(done.details.results[0].resumableUntil > Date.now());
+				assert.match(done.content, /original:/);
+				return done.content.split('original:')[1];
+			};
+			const dir = await receiveRun();
+			await call('delegate_resume', follow);
+			await assert.rejects(call('delegate_resume', follow), /not available/);
+			assert.equal(await receiveRun(), dir);
+			expire();
+			assert.ok(!fs.existsSync(dir));
+			await assert.rejects(call('delegate_resume', follow), /not available/);
+			checks++; console.log(`ok ${checks} - retained context, duplicate resume rejection and idle cleanup`);
+			checks++; console.log(`ok ${checks} - discovery and blocker trigger turns, progress only updates details`);
+		} finally { globalThis.setTimeout = realTimeout; }
 		clearTimeout(watchdog);
 	} finally { process.argv[1] = oldArgv; }
 
