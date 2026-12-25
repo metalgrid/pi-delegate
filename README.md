@@ -13,7 +13,8 @@ Each subagent runs as a separate `pi` process in the parent's working directory.
 - Per-agent, per-task, and per-invocation model overrides
 - Per-agent, per-task, and per-invocation thinking-level overrides
 - Per-invocation and per-task working-directory overrides for git worktrees
-- Parallel execution with up to four concurrent agents
+- Four shared worker slots per Pi session
+- Optional worker names for tracking, steering and termination
 - A `consensus` tool: N independent solvers, arbiter merge, optional debate rounds
 - Background jobs that report back to the parent session automatically and accept targeted steering
 - Streaming progress, token usage, cost, and child transcript rendering
@@ -156,6 +157,7 @@ Parallel tasks:
       "task": "Map the request flow"
     },
     {
+      "name": "api",
       "agent": "worker",
       "task": "Implement the approved API change",
       "cwd": "/repo/.worktrees/api-change",
@@ -167,20 +169,22 @@ Parallel tasks:
 }
 ```
 
-Top-level `model`, `thinking`, and `cwd` are defaults for tasks without their own values. A relative `cwd` resolves from the parent session's directory and must exist. Parallel batches run at most four children concurrently; additional tasks are queued.
+Top-level `model`, `thinking`, and `cwd` are defaults for tasks without their own values. A relative `cwd` resolves from the parent session's directory and must exist. `delegate` and `consensus` share four worker slots across foreground and background jobs in the same Pi session. Extra workers wait for a free slot. Each nested Pi process has its own limit.
+
+Use `tasks[].name` to identify a worker. Names must be unique within a job and can contain ASCII letters, digits, underscores and hyphens. Names are case-sensitive.
 
 Set `thinking` to pin a child's reasoning effort; per-task values override the top-level value. Without it, children start at pi's configured default thinking level.
 
-Background jobs automatically inject a completion message into the parent session and trigger a new turn. The parent agent should continue independent work or end its response instead of polling with `delegate_status`, `sleep`, or wait loops.
+Each background child sends its result to the parent as soon as it finishes and triggers a new turn. Parallel reports include the child ID and finished count. The last report includes the final job status without repeating earlier results. The parent agent should continue independent work or end its response instead of polling with `delegate_status`, `sleep`, or wait loops.
 
 ### `delegate_message`
 
-Each background child receives a stable child ID when the job starts. Queued parallel children cannot be messaged until they launch. The parent can send one active child a new instruction:
+Each background child receives a stable child ID when the job starts. Use the generated ID or the worker name as `childId` in `delegate_message` and `delegate_terminate`. Only active workers accept these commands. The parent can send one active child a new instruction:
 
 ```json
 {
   "jobId": "delegate-...",
-  "childId": "delegate-...:1",
+  "childId": "api",
   "message": "Prioritize the failing integration test and do not alter the public API.",
   "delivery": "steer"
 }
